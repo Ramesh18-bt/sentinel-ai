@@ -207,6 +207,36 @@ h1, h2, h3, h4 { letter-spacing: -0.02em; color: #f8fafc; }
 .tool-pill.ok { color: #6ee7b7; border-color: rgba(16,185,129,0.45); background: rgba(16,185,129,0.10); }
 .tool-pill.err { color: #fca5a5; border-color: rgba(239,68,68,0.45); background: rgba(239,68,68,0.10); }
 
+.cite-panel {
+    background: linear-gradient(120deg, rgba(56,189,248,0.10), rgba(16,185,129,0.04));
+    border: 1px solid rgba(56,189,248,0.34); border-left: 4px solid var(--sky);
+    border-radius: 12px; padding: 0.7rem 0.95rem; margin: 0.15rem 0 0.7rem;
+}
+.cite-panel-head {
+    display: flex; justify-content: space-between; align-items: center; gap: 0.7rem;
+    flex-wrap: wrap; font-size: 0.68rem; font-weight: 800; letter-spacing: 0.16em;
+    text-transform: uppercase; color: #7dd3fc;
+}
+.cite-panel-head .cite-count {
+    font-family: 'JetBrains Mono', monospace; font-size: 0.72rem; letter-spacing: 0.02em;
+    text-transform: none; color: #6ee7b7;
+}
+.tool-pill.lg {
+    display: inline-flex; align-items: center; gap: 0.4rem;
+    font-size: 0.74rem; padding: 0.32rem 0.7rem; border-radius: 8px;
+}
+.tool-pill.lg b { font-weight: 600; letter-spacing: 0.01em; }
+.tool-pill.lg .tool-args { color: #94a3b8; font-size: 0.7rem; }
+.tool-pill.lg.ok .tool-args { color: #a7f3d0; }
+.intent-chip {
+    font-family: 'JetBrains Mono', monospace; font-size: 0.68rem; letter-spacing: 0.08em;
+    text-transform: uppercase; color: #fde68a; background: rgba(245,158,11,0.12);
+    border: 1px solid rgba(245,158,11,0.42); border-radius: 999px; padding: 0.18rem 0.6rem;
+}
+.intent-source {
+    font-size: 0.68rem; color: #94a3b8; letter-spacing: 0.06em; align-self: center;
+}
+
 div.stButton > button {
     border-radius: 10px; border: 1px solid var(--border); font-weight: 600;
     background: rgba(15,23,42,0.9); color: #e2e8f0; transition: all 0.15s ease;
@@ -540,6 +570,56 @@ def tool_pills(citations: list[dict[str, Any]]) -> str:
         label = str(item.get("tool", "tool"))
         pills.append(f'<span class="tool-pill {css}">{escape(label)}({escape(args_text[:60])})</span>')
     return "".join(pills) or '<span class="tool-pill">no tools invoked</span>'
+
+
+def _citation_args(arguments: Any, limit: int = 52) -> str:
+    if not isinstance(arguments, dict) or not arguments:
+        return "—"
+    text = ", ".join(f"{key}={value}" for key, value in arguments.items())
+    return text if len(text) <= limit else f"{text[: limit - 1]}…"
+
+
+def citation_panel(
+    citations: list[dict[str, Any]],
+    intents: list[str] | None = None,
+    intent_source: str | None = None,
+) -> str:
+    """Always-visible grounding strip: which forensic tools produced the answer."""
+    if not citations:
+        return ""
+    succeeded = sum(1 for item in citations if item.get("ok"))
+    chips = "".join(
+        f'<span class="tool-pill lg {"ok" if item.get("ok") else "err"}">'
+        f'<b>{escape(str(item.get("tool", "tool")))}</b>'
+        f'<span class="tool-args">{escape(_citation_args(item.get("arguments")))}</span>'
+        "</span>"
+        for item in citations
+    )
+    routing = ""
+    if intents:
+        source_label = {
+            "keywords": "routed by keyword match",
+            "similarity": "routed by semantic similarity",
+            "fallback": "default routing",
+        }.get(str(intent_source or ""), "")
+        intent_chips = "".join(
+            f'<span class="intent-chip">{escape(str(intent))}</span>' for intent in intents
+        )
+        source_html = (
+            f'<span class="intent-source">{escape(source_label)}</span>' if source_label else ""
+        )
+        routing = f'<div class="cite-row" style="margin-top:0.45rem;">{intent_chips}{source_html}</div>'
+
+    return (
+        '<div class="cite-panel">'
+        '<div class="cite-panel-head">'
+        f"<span>🔗 Grounded in {len(citations)} forensic tool call(s)</span>"
+        f'<span class="cite-count">{succeeded}/{len(citations)} succeeded</span>'
+        "</div>"
+        f'<div class="cite-row" style="margin-top:0.45rem;">{chips}</div>'
+        f"{routing}"
+        "</div>"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -986,10 +1066,14 @@ with tab_chat:
                 except json.JSONDecodeError:
                     citations = []
                 if citations:
-                    with st.expander(f"🔬 Forensic tools consulted · {len(citations)}", expanded=False):
-                        st.markdown(tool_pills(citations), unsafe_allow_html=True)
+                    st.markdown(citation_panel(citations), unsafe_allow_html=True)
+                    with st.expander(
+                        f"🔬 Full tool trace · {len(citations)} calls", expanded=False
+                    ):
                         for citation in citations:
-                            st.caption(f"{citation.get('tool')} {json.dumps(citation.get('arguments', {}))}")
+                            st.caption(
+                                f"{citation.get('tool')} {json.dumps(citation.get('arguments', {}))}"
+                            )
 
     st.write("")
     st.markdown('<div class="section-title">Suggested Questions</div>', unsafe_allow_html=True)
@@ -1012,8 +1096,19 @@ with tab_chat:
             if response:
                 st.markdown(str(response.get("reply", "")))
                 citations = response.get("tool_citations", [])
+                st.markdown(
+                    citation_panel(
+                        citations,
+                        response.get("intents"),
+                        response.get("intent_source"),
+                    ),
+                    unsafe_allow_html=True,
+                )
                 if citations:
-                    with st.expander(f"🔬 Forensic tools consulted · {len(citations)}", expanded=True):
-                        st.markdown(tool_pills(citations), unsafe_allow_html=True)
+                    with st.expander(f"🔬 Full tool trace · {len(citations)} calls", expanded=False):
+                        for citation in citations:
+                            st.caption(
+                                f"{citation.get('tool')} {json.dumps(citation.get('arguments', {}))}"
+                            )
             else:
                 st.error(f"Copilot unavailable: {chat_error}")

@@ -9,7 +9,10 @@ facts. Offline mode routes intent deterministically and calls the same
 from __future__ import annotations
 
 import json
+import math
 import re
+from collections import Counter
+from functools import lru_cache
 from typing import Any
 
 from agent.state import COPILOT_MODEL, TRANSFORM_SQL_PATH, agent_mode, is_live_mode
@@ -33,6 +36,85 @@ INTENT_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("incident", ("incident", "severity", "alert", "health", "status", "resolved", "recovered")),
     ("root", ("why", "root cause", "rca", "cause", "explain", "reason")),
 )
+
+
+# ---------------------------------------------------------------------------
+# Similarity routing corpus (exemplar phrasings per intent)
+# ---------------------------------------------------------------------------
+
+INTENT_EXEMPLARS: dict[str, tuple[str, ...]] = {
+    "git": (
+        "which code change broke the pipeline",
+        "who committed the filter that dropped rows",
+        "show me the deployed diff for the transform",
+        "was this caused by a recent release",
+        "which version of the sql is running",
+    ),
+    "downstream": (
+        "which reports are affected by this",
+        "how many teams depend on this table",
+        "does the executive dashboard look wrong",
+        "what breaks if the customer table is stale",
+        "is the revenue number off for leadership",
+    ),
+    "nulls": (
+        "how many guest checkouts are missing a date",
+        "why is the signup date blank in the source",
+        "percentage of empty values in the feed",
+        "share of anonymous customers without a timestamp",
+    ),
+    "rows": (
+        "how many customers did we lose",
+        "volume is lower than usual",
+        "why is the output smaller than the input",
+        "what happened to the totals since yesterday",
+        "the numbers shrank after the last load",
+    ),
+    "logs": (
+        "did the pipeline run finish",
+        "how long did the job take",
+        "what does the orchestrator say about the load",
+        "was there an error in the run",
+        "when did the scheduled refresh execute",
+    ),
+    "fix": (
+        "how do we repair this",
+        "what should i change in the sql",
+        "can we roll this back",
+        "give me the remediation steps",
+        "put the previous version back and reload",
+    ),
+    "incident": (
+        "is everything healthy right now",
+        "was anybody paged about this",
+        "did the ticket get closed",
+        "what severity is it",
+        "are we still in a degraded state",
+    ),
+    "root": (
+        "what caused this",
+        "where did it go wrong",
+        "trace the problem to its origin",
+        "why is the data inconsistent",
+        "what is behind the discrepancy",
+    ),
+}
+
+_STOPWORDS = frozenset(
+    """
+    a an the and or but if then than that this these those there their them they we our us
+    i me my you your he she it its is are was were be been being am do does did done doing
+    have has had having for of to in on at by with from into over under as so about any some
+    can could should would will shall may might must not no nor too very just also still now
+    what which who whom whose when where why how please show tell give help explain
+    """.split()
+)
+
+_WORD_RE = re.compile(r"[a-z0-9_]+")
+
+# Cosines on short questions are small; this is the floor for a similarity match.
+SIMILARITY_THRESHOLD = 0.20
+_SIMILARITY_RELATIVE_CUTOFF = 0.72
 
 
 # ---------------------------------------------------------------------------
@@ -129,8 +211,88 @@ def _metric_pair(run_day: int = 15) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def detect_intents(message: str) -> list[str]:
-    """Keyword-routed intents, ordered and de-duplicated."""
+def _stem(word: str) -> str:
+    """Collapse plurals and simple verb endings so phrasings line up."""
+    for suffix, minimum in (("ing", 6), ("ed", 5), ("es", 5), ("s", 4)):
+        if word.endswith(suffix) and len(word) >= minimum and not word.endswith("ss"):
+            word = word[: -len(suffix)]
+            break
+    if len(word) > 3 and word[-1] == word[-2] and word[-1] not in "aeiou":
+        word = word[:-1]
+    return word
+
+
+def _tokens(text: str) -> list[str]:
+    return [
+        _stem(token)
+        for token in _WORD_RE.findall((text or "").lower())
+        if token not in _STOPWORDS and len(token) > 1
+    ]
+
+
+def _tfidf(tokens: list[str], idf: dict[str, float], default_idf: float) -> dict[str, float]:
+    counts = Counter(tokens)
+    return {
+        term: (1.0 + math.log(count)) * idf.get(term, default_idf)
+        for term, count in counts.items()
+    }
+
+
+@lru_cache(maxsize=1)
+def _intent_index() -> tuple[dict[str, dict[str, float]], dict[str, float], float]:
+    """L2-normalised tf-idf centroid per intent, built from the exemplars."""
+    corpus = {
+        intent: [_tokens(phrase) for phrase in phrases]
+        for intent, phrases in INTENT_EXEMPLARS.items()
+    }
+    documents = [tokens for phrases in corpus.values() for tokens in phrases]
+    document_frequency: Counter[str] = Counter()
+    for tokens in documents:
+        document_frequency.update(set(tokens))
+    total = max(len(documents), 1)
+    idf = {
+        term: math.log((1.0 + total) / (1.0 + frequency)) + 1.0
+        for term, frequency in document_frequency.items()
+    }
+    default_idf = math.log(1.0 + total) + 1.0
+
+    vectors: dict[str, dict[str, float]] = {}
+    for intent, phrases in corpus.items():
+        centroid: dict[str, float] = {}
+        for tokens in phrases:
+            for term, weight in _tfidf(tokens, idf, default_idf).items():
+                centroid[term] = centroid.get(term, 0.0) + weight
+        norm = math.sqrt(sum(weight * weight for weight in centroid.values())) or 1.0
+        vectors[intent] = {term: weight / norm for term, weight in centroid.items()}
+    return vectors, idf, default_idf
+
+
+def similarity_intents(
+    message: str,
+    threshold: float = SIMILARITY_THRESHOLD,
+    limit: int = 3,
+) -> list[tuple[str, float]]:
+    """Rank intents by cosine similarity to the exemplar centroids."""
+    vectors, idf, default_idf = _intent_index()
+    query = _tfidf(_tokens(message), idf, default_idf)
+    norm = math.sqrt(sum(weight * weight for weight in query.values()))
+    if not norm:
+        return []
+    query = {term: weight / norm for term, weight in query.items()}
+
+    scored = [
+        (intent, sum(weight * vector.get(term, 0.0) for term, weight in query.items()))
+        for intent, vector in vectors.items()
+    ]
+    scored = [pair for pair in scored if pair[1] >= threshold]
+    if not scored:
+        return []
+    scored.sort(key=lambda pair: (-pair[1], pair[0]))
+    best = scored[0][1]
+    return [pair for pair in scored if pair[1] >= max(threshold, best * _SIMILARITY_RELATIVE_CUTOFF)][:limit]
+
+
+def _keyword_intents(message: str) -> list[str]:
     text = (message or "").lower()
     hits: list[str] = []
     for intent, keywords in INTENT_RULES:
@@ -138,9 +300,33 @@ def detect_intents(message: str) -> list[str]:
             hits.append(intent)
     if "root" not in hits and any(word in text for word in ("why", "what happened", "explain")):
         hits.insert(0, "root")
-    if not hits:
-        hits = ["overview"]
     return hits
+
+
+def detect_intents_detailed(message: str) -> dict[str, Any]:
+    """Route an utterance: deterministic keywords first, similarity second.
+
+    The keyword table stays authoritative - it is fast, explainable and covers
+    the demo scripts. Only when it finds nothing does the embedding-free
+    tf-idf similarity pass vote, which is what rescues off-script phrasing.
+    """
+    keyword_hits = _keyword_intents(message)
+    if keyword_hits:
+        return {"intents": keyword_hits, "intent_source": "keywords", "intent_scores": {}}
+
+    scored = similarity_intents(message)
+    if scored:
+        return {
+            "intents": [intent for intent, _ in scored],
+            "intent_source": "similarity",
+            "intent_scores": {intent: round(score, 3) for intent, score in scored},
+        }
+    return {"intents": ["overview"], "intent_source": "fallback", "intent_scores": {}}
+
+
+def detect_intents(message: str) -> list[str]:
+    """Ordered, de-duplicated intents (keyword path, then similarity)."""
+    return detect_intents_detailed(message)["intents"]
 
 
 # ---------------------------------------------------------------------------
@@ -150,7 +336,8 @@ def detect_intents(message: str) -> list[str]:
 
 def _offline_answer(message: str) -> dict[str, Any]:
     session = _Session()
-    intents = detect_intents(message)
+    routing = detect_intents_detailed(message)
+    intents = routing["intents"]
     run_day = 15
     if re.search(r"day\s*(\d{1,2})", message.lower()):
         run_day = max(1, min(15, int(re.search(r"day\s*(\d{1,2})", message.lower()).group(1))))
@@ -330,6 +517,8 @@ def _offline_answer(message: str) -> dict[str, Any]:
         "tool_citations": session.citations,
         "mode": "offline",
         "intents": intents,
+        "intent_source": routing["intent_source"],
+        "intent_scores": routing["intent_scores"],
     }
 
 
@@ -395,11 +584,14 @@ def _live_answer(message: str, history: list[dict[str, Any]] | None) -> dict[str
             f"Latest job status: {(session.outputs.get('logs') or {}).get('status', 'UNKNOWN')}."
         )
 
+    routing = detect_intents_detailed(message)
     return {
         "reply": reply_text,
         "tool_citations": session.citations,
         "mode": "live",
-        "intents": detect_intents(message),
+        "intents": routing["intents"],
+        "intent_source": routing["intent_source"],
+        "intent_scores": routing["intent_scores"],
     }
 
 
@@ -426,6 +618,8 @@ def answer_question(
             "tool_citations": [],
             "mode": agent_mode(),
             "intents": [],
+            "intent_source": "fallback",
+            "intent_scores": {},
         }
     if is_live_mode():
         return _live_answer(clean, history)
@@ -444,4 +638,10 @@ def suggested_prompts() -> list[str]:
     ]
 
 
-__all__ = ["answer_question", "detect_intents", "suggested_prompts"]
+__all__ = [
+    "answer_question",
+    "detect_intents",
+    "detect_intents_detailed",
+    "similarity_intents",
+    "suggested_prompts",
+]

@@ -32,6 +32,7 @@ from core.database import (
     utc_now,
     write_transform_sql,
 )
+from core.ingest import IngestError, ingest_partition
 from core.quality_engine import recovery_is_confirmed
 from data.seed_generator import (
     inject_day15_anomaly,
@@ -51,6 +52,26 @@ class ChatRequest(BaseModel):
 
 class ApprovalRequest(BaseModel):
     approved_by: str = Field(default=DEFAULT_APPROVER, min_length=1, max_length=200)
+
+
+class IngestRow(BaseModel):
+    """One upstream customer row as delivered by the source system."""
+
+    user_id: str = Field(min_length=1, max_length=200)
+    email: str | None = Field(default=None, max_length=320)
+    registration_date: str | None = Field(default=None, max_length=40)
+    created_at: str | None = Field(default=None, max_length=40)
+
+
+class IngestRequest(BaseModel):
+    """A whole day of arrivals for one partition."""
+
+    run_day: int = Field(ge=1, le=10_000)
+    rows: list[IngestRow] = Field(min_length=1, max_length=100_000)
+    replace: bool = Field(
+        default=True,
+        description="Overwrite the run_day partition instead of appending to it.",
+    )
 
 
 def _bootstrap() -> None:
@@ -225,6 +246,31 @@ def simulate_anomaly() -> dict[str, Any]:
         return inject_day15_anomaly()
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"anomaly injection failed: {exc}") from exc
+
+
+# ---------------------------------------------------------------------------
+# Real ingestion (the watcher path - no simulation shortcuts)
+# ---------------------------------------------------------------------------
+
+
+@app.post("/ingest")
+def ingest(payload: IngestRequest) -> dict[str, Any]:
+    """Land a day of rows, run the deployed transform and evaluate quality.
+
+    No simulation constants are involved: the caller's rows are materialised by
+    whatever ``sql/transform_daily_customers.sql`` currently contains, and the
+    quality engine decides whether an incident is raised.
+    """
+    try:
+        return ingest_partition(
+            payload.run_day,
+            [row.model_dump() for row in payload.rows],
+            replace=payload.replace,
+        )
+    except IngestError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"ingest failed: {exc}") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -429,5 +475,7 @@ def chat(payload: ChatRequest) -> dict[str, Any]:
         "tool_citations": citations,
         "mode": result.get("mode", agent_mode()),
         "intents": result.get("intents", []),
+        "intent_source": result.get("intent_source", "keywords"),
+        "intent_scores": result.get("intent_scores", {}),
         "created_at": created_at,
     }

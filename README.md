@@ -47,6 +47,12 @@ Runs completely offline by default — real SQLite, real SQL, real statistical g
 Data flow: `raw_users → stg_users_cleaned (ingest_users) → dim_customers
 (transform_daily_customers) → exec_revenue_dashboard (build_exec_mart)`.
 
+Investigation is a **staged single-agent** design, not a multi-agent system: one
+LangGraph agent executes three sequential nodes (`gather_evidence →
+analyze_and_rank → draft_safe_fix`) over a shared typed `AgentState`. The stages
+are separate functions with separate responsibilities, but there is one planner,
+one tool trace and one validated `InvestigationReport`.
+
 ### The demo storyline
 
 | Stage | What happens |
@@ -55,7 +61,7 @@ Data flow: `raw_users → stg_users_cleaned (ingest_users) → dim_customers
 | Day 15 healthy | 101,200 rows in, 101,200 rows out. Quality engine passes. |
 | Day 15 anomaly | Promo pushes guest checkouts to **38.3% NULL**. Commit **`a8f92c1`** (alex.dev) adds `AND registration_date IS NOT NULL` to the transform. `dim_customers` silently lands at **62,400 rows (-37.6%)**, and `pipeline_runs.status` still says `SUCCESS`. |
 | Detection | `quality_engine.py` compares against the 14-day rolling mean/std-dev and raises a `CRITICAL` incident (row-count drop > 15%, z-score < -3, NULL-rate spike > 10pp). |
-| Investigation | The agent calls the 5 read-only tools, ranks causes with confidence scores and citations, proposes the corrected SQL + rollback plan. |
+| Investigation | One LangGraph agent runs three fixed stages — gather evidence → rank causes → draft a safe fix. It calls the 5 read-only tools, ranks causes with confidence scores and citations, and proposes the corrected SQL + rollback plan. |
 | Approval | One click rewrites `sql/transform_daily_customers.sql`, re-runs the Day 15 ETL, re-validates the guardrails (101,200 rows restored), and resolves the incident. |
 
 ---
@@ -120,8 +126,9 @@ Otherwise SentinelAI runs the offline deterministic engine, which still executes
 | `POST` | `/reset` | Reseed Days 1–14, restore healthy SQL, clear chat. |
 | `POST` | `/simulate/healthy` | Land clean Day 15. |
 | `POST` | `/simulate/anomaly` | Inject the silent Day 15 failure. |
+| `POST` | `/ingest` | Land a real day of rows (`{run_day, rows[]}`), run the deployed transform and the quality engine, and raise an incident if a guardrail trips. No simulation constants; `replace` defaults to `true` so a re-sent day overwrites its partition. |
 | `GET` | `/dashboard-data` | Metrics, runs, lineage, commits, incidents, chat + KPIs. |
-| `POST` | `/incidents/{id}/investigate` | Run the LangGraph agent, persist the report. |
+| `POST` | `/incidents/{id}/investigate` | Run the staged LangGraph investigation (gather → rank → draft), persist the report. |
 | `POST` | `/incidents/{id}/approve` | Apply `proposed_sql`, re-run ETL, verify recovery against upstream rows, resolve. Returns `409` until the incident has been investigated; a failed verification marks it `FIX_FAILED` and restores the previous SQL. |
 | `POST` | `/chat` | Data Copilot turn with tool citations. |
 
@@ -142,7 +149,7 @@ sentinel-ai/
 ├── core/quality_engine.py                  # 14-day rolling guardrails
 ├── core/tools.py                           # 5 read-only @tool forensics
 ├── agent/state.py                          # Pydantic report + graph state
-├── agent/graph.py                          # gather → analyze → draft
+├── agent/graph.py                          # one agent, 3 staged nodes: gather → analyze → draft
 ├── agent/chat_copilot.py                   # copilot (offline routing / live tools)
 ├── api/main.py                             # FastAPI closed loop
 ├── ui/app.py                               # Streamlit dark observability UI
